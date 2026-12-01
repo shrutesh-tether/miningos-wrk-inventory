@@ -27,6 +27,7 @@ const {
 const WO_TYPES = new Set(Object.values(WORK_ORDER_TYPES))
 const WO_STATUSES = new Set(Object.values(WORK_ORDER_STATUSES))
 const WO_VALID_DEVICE_TYPES_SET = new Set(WORK_ORDER_VALID_DEVICE_TYPES)
+const WO_LOCK_FIELDS = new Set(['locked', 'lockedBy', 'lockedAt'])
 const counterKey = (type) => `${WORK_ORDER_COUNTER_KEY_PREFIX}${type}`
 
 class WrkWorkOrderRack extends WrkInventoryRack {
@@ -132,13 +133,49 @@ class WrkWorkOrderRack extends WrkInventoryRack {
     data.info.assignedTo = data.info.assignedTo ?? null
     data.info.finalResult = data.info.finalResult ?? null
     data.info.warranty = data.info.warranty ?? null
+    // A WO is only locked through a lock-only update, never at creation.
+    data.info.locked = false
+    data.info.lockedBy = null
+    data.info.lockedAt = null
     if (!Array.isArray(data.info.partsMoves)) data.info.partsMoves = []
     validateWarranty(data.info.warranty)
+  }
+
+  _assertWorkOrderUnlocked (wo) {
+    if (wo?.info?.locked === true) throw new Error('ERR_WO_LOCKED')
+  }
+
+  // A lock-only update sets info.locked and nothing else. It is the only
+  // write a locked WO accepts (as an unlock), and it may lock or unlock a
+  // WO of any type in any status. lockedBy / lockedAt are tolerated here
+  // because the worker overwrites them.
+  _isLockOnlyUpdate (data) {
+    if (data.opts || data.tags || data.code || data.comment || data.forceOverwrite) return false
+    const keys = Object.keys(data.info || {})
+    return keys.includes('locked') && keys.every((k) => WO_LOCK_FIELDS.has(k))
+  }
+
+  // The worker owns lockedBy / lockedAt; caller-sent values are dropped.
+  _stampLockFields (data) {
+    if (!data.info) return
+    delete data.info.lockedBy
+    delete data.info.lockedAt
+    if (data.info.locked === undefined) return
+    if (typeof data.info.locked !== 'boolean') throw new Error('ERR_WO_LOCK_INVALID')
+    data.info.lockedBy = data.info.locked ? (data.user || null) : null
+    data.info.lockedAt = data.info.locked ? Date.now() : null
   }
 
   _validateUpdateThing (data) {
     const current = this.mem.things[data.id]
     if (!current) throw new Error('ERR_THING_NOTFOUND')
+
+    const lockOnly = this._isLockOnlyUpdate(data)
+    if (!(lockOnly && data.info.locked === false)) this._assertWorkOrderUnlocked(current)
+    if (lockOnly) {
+      this._stampLockFields(data)
+      return
+    }
 
     const currentStatus = current.info?.status
     const nextStatus = data.info?.status
@@ -162,6 +199,8 @@ class WrkWorkOrderRack extends WrkInventoryRack {
     if (data.info?.warranty !== undefined) {
       validateWarranty(data.info.warranty)
     }
+
+    this._stampLockFields(data)
   }
 
   async registerThing (req) {
@@ -176,6 +215,12 @@ class WrkWorkOrderRack extends WrkInventoryRack {
   async updateThing (req) {
     await super.updateThing(req)
     return this.mem.things[req.id] || null
+  }
+
+  // Covers comment create, edit and delete, which all pass through here.
+  _checkWriteAccessToThing (req) {
+    super._checkWriteAccessToThing(req)
+    this._assertWorkOrderUnlocked(this.mem.things[req.thingId])
   }
 
   async saveThingComment (req) {
@@ -237,7 +282,7 @@ class WrkWorkOrderRack extends WrkInventoryRack {
   async storeFile (req) {
     this._assertFileType(req)
     if (this.ctx.slave) throw new Error('ERR_SLAVE_BLOCK')
-    this._requireWorkOrder(req.workOrderId)
+    this._assertWorkOrderUnlocked(this._requireWorkOrder(req.workOrderId))
     if (!req.contentBase64 || typeof req.contentBase64 !== 'string') {
       throw new Error('ERR_WO_FILE_CONTENT_REQUIRED')
     }
@@ -274,6 +319,7 @@ class WrkWorkOrderRack extends WrkInventoryRack {
   async removeFile (req) {
     this._assertFileType(req)
     if (this.ctx.slave) throw new Error('ERR_SLAVE_BLOCK')
+    this._assertWorkOrderUnlocked(this._requireWorkOrder(req.workOrderId))
     const file = this._requireWorkOrderFile(req)
     let cleared = true
     try {
