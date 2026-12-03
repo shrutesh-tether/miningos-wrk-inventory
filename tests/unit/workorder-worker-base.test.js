@@ -8,6 +8,8 @@ const {
   WORK_ORDER_TYPES,
   WORK_ORDER_DEFAULT_PREFIX,
   WORK_ORDER_FILE_MAX_BYTES_DEFAULT,
+  WORK_ORDER_FILE_SINGLE_MAX_BYTES_DEFAULT,
+  WORK_ORDER_FILE_UPLOAD_TTL_MS_DEFAULT,
   WORK_ORDER_FILE_MIME_ALLOWLIST_DEFAULT,
   FILE_RPC_METHODS
 } = require('../../workers/lib/constants')
@@ -57,6 +59,7 @@ function newFileRack ({ slave = false, blobs } = {}) {
   r.mem = { things: {} }
   r.ctx = { slave }
   r.workOrderFileMaxBytes = 10 * 1024 * 1024
+  r.workOrderFileSingleMaxBytes = 10 * 1024 * 1024
   r.workOrderFileMimeAllowlist = new Set(['text/plain'])
   r.workOrderBlobs = blobs || {
     put: async () => ({ blockOffset: 0, byteOffset: 0, blockLength: 1, byteLength: 4 }),
@@ -92,10 +95,13 @@ test('wo-start: _start wires counters, blobs, default file limits and RPC handle
 
   const respondCalls = []
   const handleReplyCalls = []
+  const intervals = []
 
   try {
     const r = Object.create(WrkWorkOrderRack.prototype)
     r.conf = { thing: {} }
+    r.ctx = { slave: false }
+    r.interval_0 = { add: (key) => intervals.push(key) }
     r.db = { sub: () => new MockBee() }
     r.store_s1 = { getCore: () => ({ ready: async () => {} }) }
     r.net_r0 = {
@@ -110,6 +116,10 @@ test('wo-start: _start wires counters, blobs, default file limits and RPC handle
     t.ok(r.workOrderCounters, 'workOrderCounters is set')
     t.ok(r.workOrderBlobs, 'workOrderBlobs is set')
     t.is(r.workOrderFileMaxBytes, WORK_ORDER_FILE_MAX_BYTES_DEFAULT)
+    t.is(r.workOrderFileSingleMaxBytes, WORK_ORDER_FILE_SINGLE_MAX_BYTES_DEFAULT)
+    t.is(r.workOrderFileUploadTtlMs, WORK_ORDER_FILE_UPLOAD_TTL_MS_DEFAULT)
+    t.ok(r.workOrderUploads, 'workOrderUploads is set')
+    t.alike(intervals, ['sweepWorkOrderUploads'], 'upload sweep scheduled on the master')
     t.alike([...r.workOrderFileMimeAllowlist], WORK_ORDER_FILE_MIME_ALLOWLIST_DEFAULT)
 
     t.is(respondCalls.length, FILE_RPC_METHODS.length)
@@ -128,6 +138,7 @@ test('wo-start: _start honors caller-supplied prefix and file limits from conf',
   const parent = WrkInventoryRack.prototype
   const original = parent._start
   parent._start = function (cb) { cb() }
+  const intervals = []
 
   try {
     const r = Object.create(WrkWorkOrderRack.prototype)
@@ -135,9 +146,13 @@ test('wo-start: _start honors caller-supplied prefix and file limits from conf',
       thing: {
         workOrderPrefix: 'CUSTOM',
         workOrderFileMaxBytes: 123,
+        workOrderFileSingleMaxBytes: 456,
+        workOrderFileUploadTtlMs: 789,
         workOrderFileMimeAllowlist: ['application/x-custom']
       }
     }
+    r.ctx = { slave: false }
+    r.interval_0 = { add: (key) => intervals.push(key) }
     r.db = { sub: () => new MockBee() }
     r.store_s1 = { getCore: () => ({ ready: async () => {} }) }
     r.net_r0 = {
@@ -149,6 +164,8 @@ test('wo-start: _start honors caller-supplied prefix and file limits from conf',
 
     t.is(r.workOrderPrefix, 'CUSTOM')
     t.is(r.workOrderFileMaxBytes, 123)
+    t.is(r.workOrderFileSingleMaxBytes, 123, 'single-call cap never exceeds the file cap')
+    t.is(r.workOrderFileUploadTtlMs, 789)
     t.alike([...r.workOrderFileMimeAllowlist], ['application/x-custom'])
   } finally {
     parent._start = original
@@ -432,9 +449,9 @@ test('wo-file: storeFile rejects a disallowed mime type', async (t) => {
   )
 })
 
-test('wo-file: storeFile rejects content larger than workOrderFileMaxBytes', async (t) => {
+test('wo-file: storeFile rejects a single-call file larger than workOrderFileSingleMaxBytes', async (t) => {
   const r = newFileRack()
-  r.workOrderFileMaxBytes = 2
+  r.workOrderFileSingleMaxBytes = 2
   r.mem.things = { 'wo-1': { id: 'wo-1', info: {} } }
   const contentBase64 = Buffer.from('this is definitely too large').toString('base64')
   await t.exception(

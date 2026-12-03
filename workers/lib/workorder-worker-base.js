@@ -5,6 +5,7 @@ const Hyperblobs = require('hyperblobs')
 const { v4: uuidv4 } = require('uuid')
 const WrkInventoryRack = require('./worker-base')
 const { validateWarranty } = require('./warranty-schemas')
+const { resolveFileMime, joinBlobs } = require('./workorder-files')
 const {
   WORK_ORDER_THING_TYPE,
   WORK_ORDER_TYPES,
@@ -14,11 +15,16 @@ const {
   WORK_ORDER_DEFAULT_PREFIX,
   WORK_ORDER_COMMENT_KINDS,
   WORK_ORDER_FILE_MAX_BYTES_DEFAULT,
+  WORK_ORDER_FILE_SINGLE_MAX_BYTES_DEFAULT,
+  WORK_ORDER_FILE_CHUNK_MAX_BYTES,
+  WORK_ORDER_FILE_UPLOAD_TTL_MS_DEFAULT,
+  WORK_ORDER_FILE_UPLOAD_SWEEP_ITV_MS,
   WORK_ORDER_FILE_MIME_ALLOWLIST_DEFAULT,
   FILE_RPC_METHODS,
   FILE_TYPES,
   WORK_ORDER_COUNTERS_DB,
   WORK_ORDER_BLOBS_CORE,
+  WORK_ORDER_UPLOADS_DB,
   WORK_ORDER_COUNTER_KEY_PREFIX,
   WORK_ORDER_COUNTER_CAS_MAX_ATTEMPTS,
   WORK_ORDER_VALID_DEVICE_TYPES
@@ -38,18 +44,27 @@ class WrkWorkOrderRack extends WrkInventoryRack {
         this.workOrderPrefix =
           this.conf?.thing?.workOrderPrefix || WORK_ORDER_DEFAULT_PREFIX
         this.workOrderCounters = this.db.sub(WORK_ORDER_COUNTERS_DB)
+        this.workOrderUploads = this.db.sub(WORK_ORDER_UPLOADS_DB)
         this._workOrderCounterCache = new Map()
+        this._workOrderUploadsBusy = new Set()
 
         const blobCore = this.store_s1.getCore({ name: WORK_ORDER_BLOBS_CORE })
 
         await Promise.all([
           this.workOrderCounters.ready(),
+          this.workOrderUploads.ready(),
           blobCore.ready()
         ])
         this.workOrderBlobs = new Hyperblobs(blobCore)
 
         this.workOrderFileMaxBytes =
           this.conf?.thing?.workOrderFileMaxBytes || WORK_ORDER_FILE_MAX_BYTES_DEFAULT
+        this.workOrderFileSingleMaxBytes = Math.min(
+          this.workOrderFileMaxBytes,
+          this.conf?.thing?.workOrderFileSingleMaxBytes || WORK_ORDER_FILE_SINGLE_MAX_BYTES_DEFAULT
+        )
+        this.workOrderFileUploadTtlMs =
+          this.conf?.thing?.workOrderFileUploadTtlMs || WORK_ORDER_FILE_UPLOAD_TTL_MS_DEFAULT
         this.workOrderFileMimeAllowlist = new Set(
           this.conf?.thing?.workOrderFileMimeAllowlist || WORK_ORDER_FILE_MIME_ALLOWLIST_DEFAULT
         )
@@ -59,6 +74,14 @@ class WrkWorkOrderRack extends WrkInventoryRack {
           rpcServer.respond(method, async (req) => {
             return await this.net_r0.handleReply(method, req)
           })
+        }
+
+        if (!this.ctx.slave) {
+          this.interval_0.add(
+            'sweepWorkOrderUploads',
+            this._sweepWorkOrderUploads.bind(this),
+            WORK_ORDER_FILE_UPLOAD_SWEEP_ITV_MS
+          )
         }
       }
     ], cb)
@@ -279,41 +302,202 @@ class WrkWorkOrderRack extends WrkInventoryRack {
     return file
   }
 
-  async storeFile (req) {
-    this._assertFileType(req)
-    if (this.ctx.slave) throw new Error('ERR_SLAVE_BLOCK')
-    this._assertWorkOrderUnlocked(this._requireWorkOrder(req.workOrderId))
-    if (!req.contentBase64 || typeof req.contentBase64 !== 'string') {
-      throw new Error('ERR_WO_FILE_CONTENT_REQUIRED')
-    }
-    if (!req.mime || !this.workOrderFileMimeAllowlist.has(req.mime)) {
+  _assertFileMimeAllowed (mime) {
+    if (!mime || !this.workOrderFileMimeAllowlist.has(mime)) {
       throw new Error('ERR_FILE_MIME_NOT_ALLOWED')
     }
-    if (req.contentBase64.length * 0.75 > this.workOrderFileMaxBytes) {
-      throw new Error('ERR_FILE_TOO_LARGE')
-    }
-    const buf = Buffer.from(req.contentBase64, 'base64')
-    if (buf.length > this.workOrderFileMaxBytes) {
-      throw new Error('ERR_FILE_TOO_LARGE')
-    }
-    const blobRef = await this.workOrderBlobs.put(buf)
+  }
+
+  _fileMeta (req, mime, size, blobRef) {
     return {
       id: uuidv4(),
       name: req.name || 'unnamed',
-      mime: req.mime,
-      size: buf.length,
+      mime,
+      size,
       blobRef,
       ts: Date.now(),
       user: req.user || null
     }
   }
 
+  // Single-call mode stores a file of up to workOrderFileSingleMaxBytes.
+  // Chunk mode (chunkIndex set) stores up to workOrderFileMaxBytes: chunk 0
+  // starts an upload and returns its uploadId, later chunks name it and must
+  // arrive in order, and the chunk with lastChunk returns the file meta.
+  async storeFile (req) {
+    this._assertFileType(req)
+    if (this.ctx.slave) throw new Error('ERR_SLAVE_BLOCK')
+    const wo = this._requireWorkOrder(req.workOrderId)
+    this._assertWorkOrderUnlocked(wo)
+    if (WORK_ORDER_TERMINAL_STATUSES.has(wo.info?.status)) {
+      throw new Error('ERR_WO_INVALID_STATUS_TRANSITION')
+    }
+    if (!req.contentBase64 || typeof req.contentBase64 !== 'string') {
+      throw new Error('ERR_WO_FILE_CONTENT_REQUIRED')
+    }
+    if (req.chunkIndex !== undefined) return this._storeFileChunk(req)
+
+    this._assertFileMimeAllowed(req.mime)
+    if (req.contentBase64.length * 0.75 > this.workOrderFileSingleMaxBytes) {
+      throw new Error('ERR_FILE_TOO_LARGE')
+    }
+    const buf = Buffer.from(req.contentBase64, 'base64')
+    if (buf.length > this.workOrderFileSingleMaxBytes) {
+      throw new Error('ERR_FILE_TOO_LARGE')
+    }
+    const mime = resolveFileMime(req.mime, buf)
+    const blobRef = await this.workOrderBlobs.put(buf)
+    return this._fileMeta(req, mime, buf.length, blobRef)
+  }
+
+  async _storeFileChunk (req) {
+    const index = req.chunkIndex
+    if (!Number.isInteger(index) || index < 0) throw new Error('ERR_FILE_CHUNK_INVALID')
+    if (req.contentBase64.length * 0.75 > WORK_ORDER_FILE_CHUNK_MAX_BYTES) {
+      throw new Error('ERR_FILE_CHUNK_TOO_LARGE')
+    }
+
+    let upload
+    if (index === 0) {
+      if (req.uploadId !== undefined) throw new Error('ERR_FILE_CHUNK_INVALID')
+      this._assertFileMimeAllowed(req.mime)
+      upload = {
+        id: uuidv4(),
+        workOrderId: req.workOrderId,
+        name: req.name,
+        user: req.user,
+        mime: req.mime,
+        nextChunk: 0,
+        size: 0,
+        chunks: []
+      }
+    } else if (!req.uploadId || typeof req.uploadId !== 'string') {
+      throw new Error('ERR_FILE_UPLOAD_NOT_FOUND')
+    }
+
+    // Taken before the record is read, so a duplicate chunk sent while the
+    // first is still being written cannot also pass the order check.
+    const uploadId = upload ? upload.id : req.uploadId
+    if (this._workOrderUploadsBusy.has(uploadId)) throw new Error('ERR_FILE_UPLOAD_BUSY')
+    this._workOrderUploadsBusy.add(uploadId)
+
+    try {
+      if (!upload) {
+        upload = await this._loadWorkOrderUpload(uploadId)
+        if (!upload || upload.workOrderId !== req.workOrderId) {
+          throw new Error('ERR_FILE_UPLOAD_NOT_FOUND')
+        }
+        if (upload.expiresAt <= Date.now()) {
+          await this._discardWorkOrderUpload(upload)
+          throw new Error('ERR_FILE_UPLOAD_NOT_FOUND')
+        }
+        // Not fatal to the upload: a retried chunk can be resent in order.
+        if (index !== upload.nextChunk) throw new Error('ERR_FILE_CHUNK_OUT_OF_ORDER')
+      }
+
+      try {
+        return await this._appendWorkOrderUploadChunk(upload, req)
+      } catch (e) {
+        await this._discardWorkOrderUpload(upload)
+        throw e
+      }
+    } finally {
+      this._workOrderUploadsBusy.delete(uploadId)
+    }
+  }
+
+  async _appendWorkOrderUploadChunk (upload, req) {
+    const buf = Buffer.from(req.contentBase64, 'base64')
+    if (!buf.length) throw new Error('ERR_WO_FILE_CONTENT_REQUIRED')
+    if (buf.length > WORK_ORDER_FILE_CHUNK_MAX_BYTES) throw new Error('ERR_FILE_CHUNK_TOO_LARGE')
+    if (upload.size + buf.length > this.workOrderFileMaxBytes) throw new Error('ERR_FILE_TOO_LARGE')
+    if (upload.nextChunk === 0) upload.mime = resolveFileMime(upload.mime, buf)
+
+    upload.chunks.push(await this.workOrderBlobs.put(buf))
+    upload.size += buf.length
+    upload.nextChunk++
+
+    if (!req.lastChunk) {
+      upload.expiresAt = Date.now() + this.workOrderFileUploadTtlMs
+      await this._saveWorkOrderUpload(upload)
+      return { uploadId: upload.id, chunkIndex: upload.nextChunk - 1, size: upload.size }
+    }
+
+    const blobRef = await joinBlobs(this.workOrderBlobs, upload.chunks)
+    await this.workOrderUploads.del(upload.id)
+    return this._fileMeta(upload, upload.mime, upload.size, blobRef)
+  }
+
+  async _loadWorkOrderUpload (uploadId) {
+    const node = await this.workOrderUploads.get(uploadId)
+    return node ? JSON.parse(node.value.toString()) : null
+  }
+
+  async _saveWorkOrderUpload (upload) {
+    await this.workOrderUploads.put(upload.id, Buffer.from(JSON.stringify(upload)))
+  }
+
+  // Clears every chunk blob of an unfinished upload and forgets it. The
+  // caller holds the upload's busy flag.
+  async _discardWorkOrderUpload (upload) {
+    for (const ref of upload.chunks) {
+      try {
+        await this.workOrderBlobs.clear(ref)
+      } catch (e) {
+        this.debugError('ERR_WO_FILE_CLEAR_FAILED', e)
+      }
+    }
+    await this.workOrderUploads.del(upload.id)
+  }
+
+  async _sweepWorkOrderUploads () {
+    const now = Date.now()
+    const expired = []
+    for await (const { value } of this.workOrderUploads.createReadStream()) {
+      const upload = JSON.parse(value.toString())
+      if (upload.expiresAt <= now) expired.push(upload)
+    }
+    for (const upload of expired) {
+      if (this._workOrderUploadsBusy.has(upload.id)) continue
+      this._workOrderUploadsBusy.add(upload.id)
+      try {
+        await this._discardWorkOrderUpload(upload)
+      } catch (e) {
+        this.debugError('ERR_WO_UPLOAD_SWEEP_FAILED', e)
+      } finally {
+        this._workOrderUploadsBusy.delete(upload.id)
+      }
+    }
+  }
+
+  // Without offset or length the whole file is returned, for files up to
+  // workOrderFileSingleMaxBytes. Bigger files are read in ranges of up to
+  // WORK_ORDER_FILE_CHUNK_MAX_BYTES.
   async loadFile (req) {
     this._assertFileType(req)
     const file = this._requireWorkOrderFile(req)
-    const buf = await this.workOrderBlobs.get(file.blobRef)
+
+    if (req.offset === undefined && req.length === undefined) {
+      if (file.size > this.workOrderFileSingleMaxBytes) throw new Error('ERR_FILE_RANGE_REQUIRED')
+      const buf = await this.workOrderBlobs.get(file.blobRef)
+      if (!buf) throw new Error('ERR_WO_FILE_NOT_FOUND')
+      return { contentBase64: buf.toString('base64') }
+    }
+
+    const offset = req.offset ?? 0
+    const length = req.length ?? WORK_ORDER_FILE_CHUNK_MAX_BYTES
+    if (
+      !Number.isInteger(offset) || offset < 0 || offset >= file.size ||
+      !Number.isInteger(length) || length <= 0 || length > WORK_ORDER_FILE_CHUNK_MAX_BYTES
+    ) {
+      throw new Error('ERR_FILE_RANGE_INVALID')
+    }
+    const buf = await this.workOrderBlobs.get(file.blobRef, {
+      start: offset,
+      length: Math.min(length, file.size - offset)
+    })
     if (!buf) throw new Error('ERR_WO_FILE_NOT_FOUND')
-    return { contentBase64: buf.toString('base64') }
+    return { contentBase64: buf.toString('base64'), offset, length: buf.length, size: file.size }
   }
 
   async removeFile (req) {
