@@ -391,6 +391,11 @@ class WrkWorkOrderRack extends WrkInventoryRack {
           await this._discardWorkOrderUpload(upload)
           throw new Error('ERR_FILE_UPLOAD_NOT_FOUND')
         }
+        // A resend of the last stored chunk, after a lost reply, gets the
+        // same ack again without storing anything.
+        if (this._isWorkOrderUploadResend(upload, req)) {
+          return { uploadId: upload.id, chunkIndex: index, size: upload.size }
+        }
         // Not fatal to the upload: a retried chunk can be resent in order.
         if (index !== upload.nextChunk) throw new Error('ERR_FILE_CHUNK_OUT_OF_ORDER')
       }
@@ -404,6 +409,15 @@ class WrkWorkOrderRack extends WrkInventoryRack {
     } finally {
       this._workOrderUploadsBusy.delete(uploadId)
     }
+  }
+
+  // Only the last stored chunk can be resent, and only with the same length;
+  // anything else is out of order. The last chunk is never resent here: its
+  // upload record is gone once the file is stored.
+  _isWorkOrderUploadResend (upload, req) {
+    const index = upload.nextChunk - 1
+    if (req.chunkIndex !== index || req.lastChunk) return false
+    return Buffer.byteLength(req.contentBase64, 'base64') === upload.chunks[index].byteLength
   }
 
   async _appendWorkOrderUploadChunk (upload, req) {

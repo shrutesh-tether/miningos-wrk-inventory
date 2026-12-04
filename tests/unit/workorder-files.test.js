@@ -109,12 +109,14 @@ function newMockRack ({ status = WORK_ORDER_STATUSES.OPEN, locked = false } = {}
   r.workOrderUploads = new MockBee()
   r._workOrderUploadsBusy = new Set()
   r.cleared = []
+  r.putCount = 0
   let offset = 0
   r.workOrderBlobs = {
     blockSize: 64,
     put: async (buf) => {
       const ref = { blockOffset: offset, blockLength: 1, byteOffset: offset, byteLength: buf.length }
       offset++
+      r.putCount++
       return ref
     },
     clear: async (ref) => { r.cleared.push(ref.blockOffset) }
@@ -202,6 +204,56 @@ test('wo-files: a duplicate chunk sent concurrently is refused as busy', async (
   t.ok(/ERR_FILE_UPLOAD_BUSY/.test(results.find((x) => x.status === 'rejected').reason.message))
   const meta = await r.storeFile(chunk(2, 'e', { uploadId, lastChunk: true }))
   t.is(meta.size, 5, 'chunk 1 stored once')
+})
+
+test('wo-files: a resend of the last stored chunk gets the same ack and stores nothing', async (t) => {
+  const r = newMockRack()
+  const { uploadId } = await r.storeFile(chunk(0, 'abc', { mime: 'text/plain' }))
+  const ack = await r.storeFile(chunk(1, 'de', { uploadId }))
+  const puts = r.putCount
+
+  const again = await r.storeFile(chunk(1, 'de', { uploadId }))
+  t.alike(again, ack, 'same ack as the first send')
+  t.is(r.putCount, puts, 'no chunk stored')
+  t.is(JSON.parse(r.workOrderUploads.data.get(uploadId)).nextChunk, 2, 'upload not advanced')
+
+  const meta = await r.storeFile(chunk(2, 'f', { uploadId, lastChunk: true }))
+  t.is(meta.size, 6)
+})
+
+test('wo-files: after a busy refusal, the resent chunk is acked once the first call lands', async (t) => {
+  const r = newMockRack()
+  const { uploadId } = await r.storeFile(chunk(0, 'abc', { mime: 'text/plain' }))
+  const [first, second] = await Promise.allSettled([
+    r.storeFile(chunk(1, 'de', { uploadId })),
+    r.storeFile(chunk(1, 'de', { uploadId }))
+  ])
+  t.is(first.status, 'fulfilled')
+  t.ok(/ERR_FILE_UPLOAD_BUSY/.test(second.reason.message))
+
+  const retry = await r.storeFile(chunk(1, 'de', { uploadId }))
+  t.alike(retry, first.value, 'retry after busy is acked, not out of order')
+  const meta = await r.storeFile(chunk(2, 'f', { uploadId, lastChunk: true }))
+  t.is(meta.size, 6, 'chunk 1 stored once')
+})
+
+test('wo-files: only an exact resend of the last stored chunk is acked', async (t) => {
+  const r = newMockRack()
+  const { uploadId } = await r.storeFile(chunk(0, 'abc', { mime: 'text/plain' }))
+  await r.storeFile(chunk(1, 'de', { uploadId }))
+  await r.storeFile(chunk(2, 'fg', { uploadId }))
+
+  await t.exception(() => r.storeFile(chunk(2, 'fgh', { uploadId })), /ERR_FILE_CHUNK_OUT_OF_ORDER/, 'different length')
+  await t.exception(() => r.storeFile(chunk(2, 'fg', { uploadId, lastChunk: true })), /ERR_FILE_CHUNK_OUT_OF_ORDER/, 'resend marked as last')
+  await t.exception(() => r.storeFile(chunk(1, 'de', { uploadId })), /ERR_FILE_CHUNK_OUT_OF_ORDER/, 'an earlier chunk')
+  t.is(JSON.parse(r.workOrderUploads.data.get(uploadId)).nextChunk, 3, 'upload kept')
+})
+
+test('wo-files: a resend after the last chunk finds no upload', async (t) => {
+  const r = newMockRack()
+  const { uploadId } = await r.storeFile(chunk(0, 'abc', { mime: 'text/plain' }))
+  await r.storeFile(chunk(1, 'd', { uploadId, lastChunk: true }))
+  await t.exception(() => r.storeFile(chunk(1, 'd', { uploadId, lastChunk: true })), /ERR_FILE_UPLOAD_NOT_FOUND/)
 })
 
 test('wo-files: exceeding the file cap discards the upload and its chunks', async (t) => {
@@ -352,6 +404,21 @@ test('wo-files: a 50 MiB zip round-trips byte-identical through chunks and range
   t.is(cleared, true)
   const chunkRefs = [{ blockOffset: 0, blockLength: core.length }]
   t.is(await blocksPresent(core, chunkRefs), 0, 'removeFile clears every chunk and the map')
+})
+
+test('wo-files: a resent chunk mid-upload leaves the file byte-identical', async (t) => {
+  const { r } = await newStoreRack(t)
+  const buf = archive(ZIP, 10 * MiB + 123)
+  const part = (i) => buf.subarray(i * 4 * MiB, (i + 1) * 4 * MiB).toString('base64')
+
+  const { uploadId } = await r.storeFile({ ...WO_FILE, chunkIndex: 0, name: 'logs.zip', mime: 'application/zip', contentBase64: part(0) })
+  const ack = await r.storeFile({ ...WO_FILE, uploadId, chunkIndex: 1, contentBase64: part(1) })
+  t.alike(await r.storeFile({ ...WO_FILE, uploadId, chunkIndex: 1, contentBase64: part(1) }), ack)
+  const meta = await r.storeFile({ ...WO_FILE, uploadId, chunkIndex: 2, contentBase64: part(2), lastChunk: true })
+
+  t.is(meta.size, buf.length)
+  r.mem.things['wo-1'].info.files.push(meta)
+  t.ok((await download(r, meta.id)).equals(buf))
 })
 
 test('wo-files: a 51 MiB upload fails with ERR_FILE_TOO_LARGE and leaves no blob', async (t) => {
