@@ -8,6 +8,8 @@ const { validateWarranty } = require('./warranty-schemas')
 const {
   WORK_ORDER_THING_TYPE,
   WORK_ORDER_TYPES,
+  WORK_ORDER_REPAIR_TYPES,
+  WORK_ORDER_HBM_DEVICE_TYPES,
   WORK_ORDER_STATUSES,
   WORK_ORDER_TERMINAL_STATUSES,
   WORK_ORDER_VALID_TRANSITIONS,
@@ -27,6 +29,8 @@ const {
 const WO_TYPES = new Set(Object.values(WORK_ORDER_TYPES))
 const WO_STATUSES = new Set(Object.values(WORK_ORDER_STATUSES))
 const WO_VALID_DEVICE_TYPES_SET = new Set(WORK_ORDER_VALID_DEVICE_TYPES)
+const WO_REPAIR_TYPES = new Set(WORK_ORDER_REPAIR_TYPES)
+const WO_HBM_DEVICE_TYPES = new Set(WORK_ORDER_HBM_DEVICE_TYPES)
 const counterKey = (type) => `${WORK_ORDER_COUNTER_KEY_PREFIX}${type}`
 
 class WrkWorkOrderRack extends WrkInventoryRack {
@@ -115,13 +119,16 @@ class WrkWorkOrderRack extends WrkInventoryRack {
     if (!data.info.deviceType || !WO_VALID_DEVICE_TYPES_SET.has(data.info.deviceType)) {
       throw new Error('ERR_WO_DEVICE_TYPE_INVALID')
     }
+    if (data.info.type === WORK_ORDER_TYPES.HBM && !WO_HBM_DEVICE_TYPES.has(data.info.deviceType)) {
+      throw new Error('ERR_WO_DEVICE_TYPE_INVALID')
+    }
     if (!data.info.deviceModel || typeof data.info.deviceModel !== 'string') {
       throw new Error('ERR_WO_DEVICE_MODEL_INVALID')
     }
     if (!data.info.deviceIdentifier || typeof data.info.deviceIdentifier !== 'string') {
       throw new Error('ERR_WO_DEVICE_IDENTIFIER_INVALID')
     }
-    if (data.info.type === WORK_ORDER_TYPES.MICROBT_MINER || data.info.type === WORK_ORDER_TYPES.MICROBT_NON_MINER) {
+    if (WO_REPAIR_TYPES.has(data.info.type)) {
       if (!data.info.issue || typeof data.info.issue !== 'string') {
         throw new Error('ERR_WO_ISSUE_INVALID')
       }

@@ -63,6 +63,17 @@ Configure worker logging and debug settings:
 }
 ```
 
+### HBM Tanks (config/global.config.json)
+
+Optional. The `hbm` block describes the ACME container tanks and is read by the PSU, hashboard and controller workers at start. See [HBM (ACME Container) Contract](#hbm-acme-container-contract) for the shape; `config/global.config.json.example` carries a complete block.
+
+- `location` must be a known inventory location.
+- `tanks` needs at least one entry; each `number` is a unique positive integer, `type` is `canaan` or `whatsminer`, `positions` is a positive integer.
+- `brands` maps each brand code to `canaan` or `whatsminer`; every tank type needs at least one brand.
+- `models` is keyed by `psu`, `hashboard` or `controller`.
+
+A worker with a malformed block, or a `global.config.json` it cannot parse, stops at start with `ERR_HBM_CONFIG_INVALID` and the reason. A worker without the block runs with the tank rules off. Deploy the same block to all three part workers; `getWrkConf` returns it to callers.
+
 ## Starting the Worker
 
 The inventory worker supports multiple specialized types for different part categories.
@@ -128,6 +139,44 @@ Examples:
 - `HB-AM-S19XP-03` (Hashboard for Antminer S19 XP)
 - `CTRL-AV-A1246-02` (Controller for Avalon A1246)
 
+### HBM (ACME Container) Contract
+
+Parts installed in the ACME container are tracked per tank seat. The names below are shared with `miningos-app-node` and must not drift.
+
+| Field | Where | Meaning |
+|-------|-------|---------|
+| `info.pos` | part | Seat as `<tank>_<position>`, e.g. `1_75`. Only set while `info.location` is `acme.container` |
+| `info.devicePos` | work order | Seat of the part when the work order was opened |
+| `info.confirmedIssues` | work order | Confirmed issue keys, e.g. `hb_repair.i2c_bus` |
+| `info.locked`, `info.lockedBy`, `info.lockedAt` | work order | Lock state |
+| `partsMoves[].fromPos`, `partsMoves[].toPos` | work order | Seat trail of a move or replacement |
+
+Work order type `5` (`HBM`) is a repair work order for a PSU, hashboard or controller. Types `3`, `4` and `5` are the repair types (`WORK_ORDER_REPAIR_TYPES`).
+
+Tanks are described by the `hbm` block of `config/global.config.json`, read by the PSU, hashboard and controller workers:
+
+```json
+{
+  "hbm": {
+    "location": "acme.container",
+    "tanks": [
+      { "number": 1, "type": "canaan", "positions": 150 },
+      { "number": 2, "type": "whatsminer", "positions": 150 }
+    ],
+    "brands": { "av": "canaan", "wm": "whatsminer" },
+    "models": {
+      "hashboard": ["A3197", "M66S"],
+      "controller": ["CB-AVA", "CB6V2"],
+      "psu": ["PS273A"]
+    }
+  }
+}
+```
+
+`brands` maps a part's brand code (`info.parentDeviceModel`) to a tank type. `models` lists the part models that belong to the container.
+
+Error codes added for this contract live in `ERRORS` in `workers/lib/constants.js`.
+
 ### Validation Rules
 
 The worker enforces strict validation:
@@ -140,6 +189,31 @@ The worker enforces strict validation:
    - PSUs: `serialNum` required
    - Hashboards: `serialNum` recommended
    - Controllers: `serialNum` recommended
+
+### Tank Seat Rules
+
+Active on the PSU, hashboard and controller workers when the `hbm` block is configured. Checked on `registerThing` and `updateThing` whenever a part's location or seat changes, and when the brand code of a seated hashboard or controller changes; any other update is not checked.
+
+| Rule | Error |
+|------|-------|
+| A part in the container location needs `info.pos` | `ERR_PART_POS_REQUIRED` |
+| `info.pos` is `<tank>_<position>` without leading zeros, the tank exists and the position is within it | `ERR_PART_POS_INVALID` |
+| `info.pos` is not accepted outside the container location | `ERR_PART_POS_NOT_ALLOWED` |
+| A hashboard or controller's brand code (`info.parentDeviceModel`) must map to the tank's type. PSUs fit any tank | `ERR_PART_TANK_VENDOR_MISMATCH` |
+| No other part of the same type holds the seat | `ERR_PART_POS_OCCUPIED` |
+| Changing the seat of a registered part needs `info.workOrderId` | `ERR_PART_MOVE_REQUIRES_WO` |
+
+A part entering the container becomes `in_operation` and a part leaving it becomes `faulty`, unless the request carries a status. The seat is cleared when a part leaves. A seat is held from the check until the write finishes, so two requests for one seat cannot both succeed. Writes to the same part run one after another.
+
+### Tank Stats
+
+With the `hbm` block configured, a part in the container location is no longer a spare: it is left out of `spare_parts_cnt`, `spare_parts_type_group_cnt`, `spare_part_inventory_status_group_cnt` and `spare_part_inventory_location_group_cnt`. Each part worker also writes `seated_parts_tank_group_cnt`, the number of its parts seated per tank, keyed by tank number:
+
+```json
+{ "spare_parts_cnt": 12, "seated_parts_tank_group_cnt": { "1": 148, "2": 150 } }
+```
+
+A part in the container whose `info.pos` does not name a seat of a configured tank is counted in neither. Without the `hbm` block the stats are unchanged and `seated_parts_tank_group_cnt` is not written. The ork needs a `seated_parts_tank_group_cnt_aggr` entry in its `aggr.stats.json` to serve the count.
 
 ## RPC Methods
 

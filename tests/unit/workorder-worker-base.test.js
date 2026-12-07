@@ -239,6 +239,48 @@ test('wo-spike: _validateRegisterThing requires issue for MICROBT_NON_MINER too'
   t.is(valid.info.status, WORK_ORDER_STATUSES.OPEN)
 })
 
+test('wo-hbm: _validateRegisterThing accepts an HBM work order for a part and leaves it open', (t) => {
+  const r = newRack()
+  for (const deviceType of ['psu', 'hashboard', 'controller']) {
+    const wo = { info: { type: WORK_ORDER_TYPES.HBM, deviceType, deviceModel: 'A3197', deviceIdentifier: 'SN-1', issue: 'no hash' } }
+    r._validateRegisterThing(wo)
+    t.is(wo.info.status, WORK_ORDER_STATUSES.OPEN)
+    t.absent(wo.info.closedAt)
+  }
+})
+
+test('wo-hbm: _validateRegisterThing rejects a miner and a missing issue on an HBM work order', (t) => {
+  const r = newRack()
+  const base = { type: WORK_ORDER_TYPES.HBM, deviceModel: 'A3197', deviceIdentifier: 'SN-1' }
+  t.exception(() => r._validateRegisterThing({ info: { ...base, deviceType: 'miner', issue: 'i' } }), /ERR_WO_DEVICE_TYPE_INVALID/)
+  t.exception(() => r._validateRegisterThing({ info: { ...base, deviceType: 'psu' } }), /ERR_WO_ISSUE_INVALID/)
+})
+
+test('wo-hbm: a closed HBM work order needs a reopen before any other edit', (t) => {
+  const r = newRack()
+  r.mem.things = {
+    hbm: { id: 'hbm', info: { type: WORK_ORDER_TYPES.HBM, status: WORK_ORDER_STATUSES.CLOSED } }
+  }
+  t.exception(() => r._validateUpdateThing({ id: 'hbm', info: { issue: 'edited' } }), /ERR_WO_INVALID_STATUS_TRANSITION/)
+  t.execution(() => r._validateUpdateThing({ id: 'hbm', info: { status: WORK_ORDER_STATUSES.OPEN } }))
+})
+
+test('wo-hbm: registerThing numbers HBM work orders on their own counter', async (t) => {
+  const parent = Object.getPrototypeOf(WrkWorkOrderRack.prototype)
+  const original = parent.registerThing
+  const codes = []
+  parent.registerThing = async function (req) { codes.push(req.code) }
+  try {
+    const r = newRack()
+    await r.registerThing({ id: 'wo-a', info: { type: WORK_ORDER_TYPES.MICROBT_MINER } })
+    await r.registerThing({ id: 'wo-b', info: { type: WORK_ORDER_TYPES.HBM } })
+    await r.registerThing({ id: 'wo-c', info: { type: WORK_ORDER_TYPES.HBM } })
+    t.alike(codes, ['IVI-3-0001', 'IVI-5-0001', 'IVI-5-0002'])
+  } finally {
+    parent.registerThing = original
+  }
+})
+
 test('wo-spike: _validateUpdateThing enforces transitions and terminal-state guard', (t) => {
   const r = newRack()
   r.mem.things = {
