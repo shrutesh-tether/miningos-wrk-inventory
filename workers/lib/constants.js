@@ -67,6 +67,8 @@ const WORK_ORDER_COMMENT_KINDS = new Set(['note'])
 
 const WORK_ORDER_VALID_DEVICE_TYPES = ['miner', 'psu', 'hashboard', 'controller']
 
+const WORK_ORDER_LOCK_FIELDS = ['locked', 'lockedBy', 'lockedAt']
+
 const MINER_LOCATIONS = ['workshop.warehouse', 'workshop.lab', 'site.warehouse', 'site.lab', 'site.container', 'miner.room', 'vendor', 'acme.container', 'scrapped', 'disposed', 'unknown']
 
 const HBM_TANK_TYPES = ['canaan', 'whatsminer']
@@ -166,6 +168,7 @@ module.exports = {
   WORK_ORDER_COUNTER_KEY_PREFIX,
   WORK_ORDER_COUNTER_CAS_MAX_ATTEMPTS,
   WORK_ORDER_VALID_DEVICE_TYPES,
+  WORK_ORDER_LOCK_FIELDS,
   SPARE_PART_INITIAL_LOCATION,
   MINER_LOCATIONS,
   HBM_TANK_TYPES,
