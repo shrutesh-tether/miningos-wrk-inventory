@@ -74,6 +74,18 @@ Optional. The `hbm` block describes the ACME container tanks and is read by the 
 
 A worker with a malformed block, or a `global.config.json` it cannot parse, stops at start with `ERR_HBM_CONFIG_INVALID` and the reason. A worker without the block runs with the tank rules off. Deploy the same block to all three part workers; `getWrkConf` returns it to callers.
 
+### Work Order Files (config/base.thing.json)
+
+Optional keys read by the work order worker. All sizes are in bytes.
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `workOrderFileMaxBytes` | 50 MiB | Largest file, in either upload mode |
+| `workOrderFileSingleMaxBytes` | `workOrderFileMaxBytes` if set, else 10 MiB | Largest file `storeFile` accepts in one call and `loadFile` returns without a range. Never above `workOrderFileMaxBytes` |
+| `workOrderFileUploadTtlMs` | 15 min | How long an unfinished chunk upload lives after its last chunk |
+| `workOrderFileUploadSweepItvMs` | 60 s | How often expired chunk uploads are cleared |
+| `workOrderFileMimeAllowlist` | images, PDF, text, CSV, JSON, zip, rar | Accepted MIME types. Zip and rar uploads must start with an archive signature |
+
 ## Starting the Worker
 
 The inventory worker supports multiple specialized types for different part categories.
@@ -329,6 +341,22 @@ hp-rpc-cli -s inventory -m listThings -d '{}'
   }
 ]
 ```
+
+### storeFile / loadFile / removeFile
+
+Work order worker only. Every call takes `type: "work_order"` and `workOrderId`. `storeFile` and `removeFile` are refused on a locked work order (`ERR_WO_LOCKED`), and `storeFile` is refused on a closed or cancelled one (`ERR_WO_INVALID_STATUS_TRANSITION`).
+
+**storeFile, single call:** `name`, `mime`, `contentBase64`, up to `workOrderFileSingleMaxBytes`. Returns the file meta (`id`, `name`, `mime`, `size`, `blobRef`, `ts`, `user`), which the caller adds to the work order's `info.files` with `updateThing`; `loadFile` and `removeFile` look files up there.
+
+**storeFile, chunk mode:** for files up to `workOrderFileMaxBytes`, in chunks of up to 8 MiB sent in order.
+- Chunk 0: `chunkIndex: 0`, `name`, `mime`, `contentBase64`. Returns `{ uploadId, chunkIndex, size }`.
+- Later chunks: `uploadId`, `chunkIndex`, `contentBase64`. Set `lastChunk: true` on the final chunk to get the file meta back.
+- Resending the last stored chunk (e.g. after a lost reply) returns the same ack. A chunk sent while the same upload is still writing fails with `ERR_FILE_UPLOAD_BUSY` and can be retried.
+- Other errors: `ERR_FILE_CHUNK_INVALID`, `ERR_FILE_CHUNK_OUT_OF_ORDER`, `ERR_FILE_CHUNK_TOO_LARGE`, `ERR_FILE_UPLOAD_NOT_FOUND` (unknown or expired upload), `ERR_FILE_TOO_LARGE`, `ERR_FILE_MIME_NOT_ALLOWED`, `ERR_FILE_SIGNATURE_MISMATCH`.
+
+**loadFile:** `fileId`. Without `offset` / `length` returns `{ contentBase64 }` for files up to `workOrderFileSingleMaxBytes`, else `ERR_FILE_RANGE_REQUIRED`. With them, returns up to 8 MiB as `{ contentBase64, offset, length, size }`; a bad range fails with `ERR_FILE_RANGE_INVALID`.
+
+**removeFile:** `fileId`. Returns `{ cleared }`.
 
 ## Development
 

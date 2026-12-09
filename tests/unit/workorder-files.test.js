@@ -309,6 +309,24 @@ test('wo-files: the sweep discards expired uploads and skips live and busy ones'
   t.alike(r.cleared, [0], 'only the expired idle upload was cleared')
 })
 
+test('wo-files: the sweep never rejects, skipping corrupt records and surviving a failed read', async (t) => {
+  const r = newMockRack()
+  const errors = []
+  r.debugError = (data) => errors.push(data)
+  const a = await r.storeFile(chunk(0, 'a', { mime: 'text/plain' }))
+  const rec = JSON.parse(r.workOrderUploads.data.get(a.uploadId))
+  r.workOrderUploads.data.set(a.uploadId, JSON.stringify({ ...rec, expiresAt: Date.now() - 1 }))
+  r.workOrderUploads.data.set('corrupt', '{not json')
+
+  await r._sweepWorkOrderUploads()
+  t.alike([...r.workOrderUploads.data.keys()], ['corrupt'], 'the expired upload is still swept')
+  t.alike(errors, ['ERR_WO_FILE_UPLOAD_SWEEP_FAILED corrupt'])
+
+  r.workOrderUploads.createReadStream = async function * () { throw new Error('read failed') }
+  await r._sweepWorkOrderUploads()
+  t.is(errors.at(-1), 'ERR_WO_FILE_UPLOAD_SWEEP_FAILED', 'a failed read is logged, not thrown')
+})
+
 // Real Corestore, Hyperblobs and Hyperbee on disk, as the worker runs them.
 async function newStoreRack (t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wo-files-'))

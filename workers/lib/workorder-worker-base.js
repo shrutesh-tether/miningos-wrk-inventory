@@ -20,7 +20,7 @@ const {
   WORK_ORDER_FILE_SINGLE_MAX_BYTES_DEFAULT,
   WORK_ORDER_FILE_CHUNK_MAX_BYTES,
   WORK_ORDER_FILE_UPLOAD_TTL_MS_DEFAULT,
-  WORK_ORDER_FILE_UPLOAD_SWEEP_ITV_MS,
+  WORK_ORDER_FILE_UPLOAD_SWEEP_ITV_MS_DEFAULT,
   WORK_ORDER_FILE_MIME_ALLOWLIST_DEFAULT,
   FILE_RPC_METHODS,
   FILE_TYPES,
@@ -63,9 +63,13 @@ class WrkWorkOrderRack extends WrkInventoryRack {
 
         this.workOrderFileMaxBytes =
           this.conf?.thing?.workOrderFileMaxBytes || WORK_ORDER_FILE_MAX_BYTES_DEFAULT
+        // workOrderFileMaxBytes was the single-call cap before chunk mode, so a
+        // rack that sets only it keeps storing and loading whole files that big.
         this.workOrderFileSingleMaxBytes = Math.min(
           this.workOrderFileMaxBytes,
-          this.conf?.thing?.workOrderFileSingleMaxBytes || WORK_ORDER_FILE_SINGLE_MAX_BYTES_DEFAULT
+          this.conf?.thing?.workOrderFileSingleMaxBytes ||
+            this.conf?.thing?.workOrderFileMaxBytes ||
+            WORK_ORDER_FILE_SINGLE_MAX_BYTES_DEFAULT
         )
         this.workOrderFileUploadTtlMs =
           this.conf?.thing?.workOrderFileUploadTtlMs || WORK_ORDER_FILE_UPLOAD_TTL_MS_DEFAULT
@@ -84,7 +88,7 @@ class WrkWorkOrderRack extends WrkInventoryRack {
           this.interval_0.add(
             'sweepWorkOrderUploads',
             this._sweepWorkOrderUploads.bind(this),
-            WORK_ORDER_FILE_UPLOAD_SWEEP_ITV_MS
+            this.conf?.thing?.workOrderFileUploadSweepItvMs || WORK_ORDER_FILE_UPLOAD_SWEEP_ITV_MS_DEFAULT
           )
         }
       }
@@ -434,6 +438,9 @@ class WrkWorkOrderRack extends WrkInventoryRack {
     if (upload.size + buf.length > this.workOrderFileMaxBytes) throw new Error('ERR_FILE_TOO_LARGE')
     if (upload.nextChunk === 0) upload.mime = resolveFileMime(upload.mime, buf)
 
+    // The upload record is the sweep's only list of chunk blobs. A crash
+    // between this put and the save below, or between joinBlobs and the del,
+    // leaves blobs that nothing references and nothing clears.
     upload.chunks.push(await this.workOrderBlobs.put(buf))
     upload.size += buf.length
     upload.nextChunk++
@@ -471,12 +478,25 @@ class WrkWorkOrderRack extends WrkInventoryRack {
     await this.workOrderUploads.del(upload.id)
   }
 
+  // interval_0 drops the returned promise, so nothing here may reject: an
+  // unhandled rejection would stop the worker.
   async _sweepWorkOrderUploads () {
     const now = Date.now()
     const expired = []
-    for await (const { value } of this.workOrderUploads.createReadStream()) {
-      const upload = JSON.parse(value.toString())
-      if (upload.expiresAt <= now) expired.push(upload)
+    try {
+      for await (const { key, value } of this.workOrderUploads.createReadStream()) {
+        let upload
+        try {
+          upload = JSON.parse(value.toString())
+        } catch (e) {
+          this.debugError(`ERR_WO_FILE_UPLOAD_SWEEP_FAILED ${key}`, e)
+          continue
+        }
+        if (upload.expiresAt <= now) expired.push(upload)
+      }
+    } catch (e) {
+      this.debugError('ERR_WO_FILE_UPLOAD_SWEEP_FAILED', e)
+      return
     }
     for (const upload of expired) {
       if (this._workOrderUploadsBusy.has(upload.id)) continue
@@ -484,7 +504,7 @@ class WrkWorkOrderRack extends WrkInventoryRack {
       try {
         await this._discardWorkOrderUpload(upload)
       } catch (e) {
-        this.debugError('ERR_WO_UPLOAD_SWEEP_FAILED', e)
+        this.debugError('ERR_WO_FILE_UPLOAD_SWEEP_FAILED', e)
       } finally {
         this._workOrderUploadsBusy.delete(upload.id)
       }

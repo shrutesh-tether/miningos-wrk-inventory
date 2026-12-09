@@ -148,11 +148,12 @@ test('wo-start: _start honors caller-supplied prefix and file limits from conf',
         workOrderFileMaxBytes: 123,
         workOrderFileSingleMaxBytes: 456,
         workOrderFileUploadTtlMs: 789,
+        workOrderFileUploadSweepItvMs: 321,
         workOrderFileMimeAllowlist: ['application/x-custom']
       }
     }
     r.ctx = { slave: false }
-    r.interval_0 = { add: (key) => intervals.push(key) }
+    r.interval_0 = { add: (key, fn, itv) => intervals.push([key, itv]) }
     r.db = { sub: () => new MockBee() }
     r.store_s1 = { getCore: () => ({ ready: async () => {} }) }
     r.net_r0 = {
@@ -166,7 +167,31 @@ test('wo-start: _start honors caller-supplied prefix and file limits from conf',
     t.is(r.workOrderFileMaxBytes, 123)
     t.is(r.workOrderFileSingleMaxBytes, 123, 'single-call cap never exceeds the file cap')
     t.is(r.workOrderFileUploadTtlMs, 789)
+    t.alike(intervals, [['sweepWorkOrderUploads', 321]])
     t.alike([...r.workOrderFileMimeAllowlist], ['application/x-custom'])
+  } finally {
+    parent._start = original
+  }
+})
+
+test('wo-start: a rack setting only workOrderFileMaxBytes keeps it as the single-call cap', async (t) => {
+  const parent = WrkInventoryRack.prototype
+  const original = parent._start
+  parent._start = function (cb) { cb() }
+
+  try {
+    const r = Object.create(WrkWorkOrderRack.prototype)
+    r.conf = { thing: { workOrderFileMaxBytes: 20 * 1024 * 1024 } }
+    r.ctx = { slave: false }
+    r.interval_0 = { add: () => {} }
+    r.db = { sub: () => new MockBee() }
+    r.store_s1 = { getCore: () => ({ ready: async () => {} }) }
+    r.net_r0 = { rpcServer: { respond: () => {} }, handleReply: async () => {} }
+
+    await new Promise((resolve) => r._start(resolve))
+
+    t.is(r.workOrderFileMaxBytes, 20 * 1024 * 1024)
+    t.is(r.workOrderFileSingleMaxBytes, 20 * 1024 * 1024, 'whole-file store and load keep the configured size')
   } finally {
     parent._start = original
   }
