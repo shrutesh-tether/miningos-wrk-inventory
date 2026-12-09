@@ -1,0 +1,15 @@
+{
+  "hbm": {
+    "location": "acme.container",
+    "tanks": [
+      { "number": 1, "type": "canaan", "positions": 150 },
+      { "number": 2, "type": "whatsminer", "positions": 150 }
+    ],
+    "brands": { "av": "canaan", "wm": "whatsminer" },
+    "models": {
+      "hashboard": ["A3197", "M66S"],
+      "controller": ["CB-AVA", "CB6V2"],
+      "psu": ["PS273A"]
+    }
+  }
+}
