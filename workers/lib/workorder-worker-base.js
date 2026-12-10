@@ -192,7 +192,7 @@ class WrkWorkOrderRack extends WrkInventoryRack {
   }
 
   _assertWorkOrderUnlocked (wo) {
-    if (wo?.info?.locked === true) throw new Error('ERR_WO_LOCKED')
+    if (wo?.info?.locked === true) throw new Error(ERRORS.WO_LOCKED)
   }
 
   // A lock-only update sets info.locked and nothing else. It is the only
@@ -207,13 +207,18 @@ class WrkWorkOrderRack extends WrkInventoryRack {
 
   // The worker owns lockedBy / lockedAt; caller-sent values are dropped.
   _stampLockFields (data) {
-    if (!data.info) return
     delete data.info.lockedBy
     delete data.info.lockedAt
-    if (data.info.locked === undefined) return
-    if (typeof data.info.locked !== 'boolean') throw new Error('ERR_WO_LOCK_INVALID')
+    if (typeof data.info.locked !== 'boolean') throw new Error(ERRORS.WO_LOCK_INVALID)
     data.info.lockedBy = data.info.locked ? (data.user || null) : null
     data.info.lockedAt = data.info.locked ? Date.now() : null
+  }
+
+  // Any other update leaves the lock as it is, so a resent lock field (a form
+  // save that sends the whole info back) is dropped rather than applied.
+  _dropLockFields (data) {
+    if (!data.info) return
+    for (const field of WO_LOCK_FIELDS) delete data.info[field]
   }
 
   _validateUpdateThing (data) {
@@ -239,7 +244,7 @@ class WrkWorkOrderRack extends WrkInventoryRack {
     // it keeps its closure date. It may not lose them all.
     if (repair && currentStatus === WORK_ORDER_STATUSES.CLOSED && isConfirmedIssuesOnlyUpdate(data, current)) {
       if (data.info.confirmedIssues.length === 0) throw new Error(ERRORS.WO_CLOSE_CONFIRMED_ISSUES_REQUIRED)
-      this._stampLockFields(data)
+      this._dropLockFields(data)
       return
     }
 
@@ -277,7 +282,7 @@ class WrkWorkOrderRack extends WrkInventoryRack {
       else if (data.forceOverwrite) data.info.closedAt = current.info?.closedAt ?? null
     }
 
-    this._stampLockFields(data)
+    this._dropLockFields(data)
   }
 
   async registerThing (req) {
@@ -568,9 +573,11 @@ class WrkWorkOrderRack extends WrkInventoryRack {
       return { contentBase64: buf.toString('base64') }
     }
 
+    // info.files is written by the caller, so a meta may lack a usable size.
     const offset = req.offset ?? 0
     const length = req.length ?? WORK_ORDER_FILE_CHUNK_MAX_BYTES
     if (
+      !Number.isInteger(file.size) ||
       !Number.isInteger(offset) || offset < 0 || offset >= file.size ||
       !Number.isInteger(length) || length <= 0 || length > WORK_ORDER_FILE_CHUNK_MAX_BYTES
     ) {

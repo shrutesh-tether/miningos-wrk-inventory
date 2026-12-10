@@ -153,6 +153,17 @@ test('wo-files: single-call mode stores a sniffed archive under its detected MIM
   )
 })
 
+test('wo-files: a range read of a file meta without a usable size is refused', async (t) => {
+  const r = newMockRack()
+  r.mem.things['wo-1'].info.files = [
+    { id: 'f-1', blobRef: { blockOffset: 0 } },
+    { id: 'f-2', blobRef: { blockOffset: 1 }, size: '12' }
+  ]
+  for (const fileId of ['f-1', 'f-2']) {
+    await t.exception(() => r.loadFile({ ...WO_FILE, fileId, offset: 0, length: 4 }), /ERR_FILE_RANGE_INVALID/, fileId)
+  }
+})
+
 test('wo-files: chunk mode appends in order and returns file meta on the last chunk', async (t) => {
   const r = newMockRack()
   const first = await r.storeFile(chunk(0, 'abc', { name: 'n.txt', mime: 'text/plain', user: 'tech@x' }))

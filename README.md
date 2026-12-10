@@ -246,6 +246,8 @@ A closed, unlocked repair work order accepts an update that changes only `confir
 
 The worker owns `info.closedAt`: it is stamped on the move to `closed` and nulled on reopen. A value sent by the caller is ignored, so a backfill keeps the original closure date and a reopen and re-close moves it.
 
+A work order is locked or unlocked only by a lock-only update: one whose `info` carries `locked` (a boolean, else `ERR_WO_LOCK_INVALID`) and no other field but `lockedBy` / `lockedAt`. The worker stamps `lockedBy` / `lockedAt` itself. Lock fields sent with any other update are dropped. A locked work order refuses every write except that unlock (`ERR_WO_LOCKED`).
+
 ## RPC Methods
 
 All RPC methods are exposed via Hyperswarm. Use `hp-rpc-cli` for testing.

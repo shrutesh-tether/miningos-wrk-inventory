@@ -5,7 +5,8 @@ const WrkWorkOrderRack = require('../../workers/lib/workorder-worker-base')
 const {
   CONFIRMED_ISSUE_KEYS,
   validateConfirmedIssues,
-  isConfirmedIssuesOnlyUpdate
+  isConfirmedIssuesOnlyUpdate,
+  sameValue
 } = require('../../workers/lib/confirmed-issues')
 const {
   WORK_ORDER_STATUSES,
@@ -202,6 +203,33 @@ test('wo-backfill: a form save resending stored values still counts as a backfil
   t.is(r.mem.things.wo.info.closedAt, 1000)
 })
 
+test('wo-backfill: resent objects match their stored values whatever the key order', (t) => {
+  const warranty = { vendor: 'wm', until: 100, rma: { id: 'r-1', open: true } }
+  const move = { role: 'diagnosis', partCode: 'PS-WM-APW12-01', ts: 5 }
+  const current = { info: { status: CLOSED, warranty, partsMoves: [move] } }
+  t.ok(isConfirmedIssuesOnlyUpdate({
+    info: {
+      confirmedIssues: [],
+      warranty: { rma: { open: true, id: 'r-1' }, until: 100, vendor: 'wm' },
+      partsMoves: [{ ts: 5, partCode: 'PS-WM-APW12-01', role: 'diagnosis' }]
+    }
+  }, current))
+  t.absent(isConfirmedIssuesOnlyUpdate({ info: { confirmedIssues: [], warranty: { ...warranty, until: 101 } } }, current), 'changed value')
+  t.absent(isConfirmedIssuesOnlyUpdate({ info: { confirmedIssues: [], warranty: { ...warranty, extra: null } } }, current), 'added key')
+  t.absent(isConfirmedIssuesOnlyUpdate({ info: { confirmedIssues: [], partsMoves: [move, move] } }, current), 'added entry')
+  t.absent(isConfirmedIssuesOnlyUpdate({ info: { confirmedIssues: [], partsMoves: { 0: move } } }, current), 'object for array')
+})
+
+test('wo-backfill: a resent lock field is dropped, never applied', (t) => {
+  const r = newRack()
+  addWo(r, 'wo', repairWo(WORK_ORDER_TYPES.HBM, { status: CLOSED, closedAt: 1000, locked: false, lockedBy: null, lockedAt: null }))
+  for (const locked of [false, true]) {
+    const req = { id: 'wo', info: { confirmedIssues: ['hb_repair.i2c_bus'], locked, lockedBy: 'forged', lockedAt: 1 } }
+    r._validateUpdateThing(req)
+    t.alike(req.info, { confirmedIssues: ['hb_repair.i2c_bus'] }, `locked: ${locked}`)
+  }
+})
+
 test('wo-backfill: an empty list, another change, a comment or an invalid key is refused', (t) => {
   const r = newRack()
   addWo(r, 'wo', repairWo(WORK_ORDER_TYPES.HBM, { status: CLOSED, closedAt: 1000 }))
@@ -224,6 +252,60 @@ test('wo-backfill: a locked or cancelled WO refuses it', (t) => {
   const data = { info: { confirmedIssues: ['hb_repair.i2c_bus'] } }
   t.exception(() => r._validateUpdateThing({ id: 'locked', ...data }), /ERR_WO_LOCKED/)
   t.exception(() => r._validateUpdateThing({ id: 'cancelled', ...data }), /ERR_WO_INVALID_STATUS_TRANSITION/)
+})
+
+test('wo-backfill: sameValue compares primitives strictly', (t) => {
+  t.ok(sameValue('x', 'x'))
+  t.ok(sameValue(5, 5))
+  t.ok(sameValue(null, null))
+  t.ok(sameValue(undefined, undefined))
+  t.absent(sameValue(5, '5'), 'no type coercion')
+  t.absent(sameValue(0, false))
+  t.absent(sameValue(null, undefined))
+  t.absent(sameValue('', null))
+})
+
+test('wo-backfill: sameValue never matches null or a primitive against an object', (t) => {
+  t.absent(sameValue(null, {}))
+  t.absent(sameValue({}, null))
+  t.absent(sameValue(null, []))
+  t.absent(sameValue('x', { 0: 'x' }))
+  t.absent(sameValue(undefined, {}))
+})
+
+test('wo-backfill: sameValue ignores object key order, at any depth', (t) => {
+  t.ok(sameValue({}, {}))
+  t.ok(sameValue({ a: 1, b: 2 }, { b: 2, a: 1 }))
+  t.ok(sameValue(
+    { vendor: 'wm', rma: { id: 'r-1', open: true }, moves: [{ role: 'diagnosis', ts: 5 }] },
+    { moves: [{ ts: 5, role: 'diagnosis' }], rma: { open: true, id: 'r-1' }, vendor: 'wm' }
+  ))
+})
+
+test('wo-backfill: sameValue tells objects apart by keys and values', (t) => {
+  t.absent(sameValue({ a: 1 }, { a: 2 }), 'changed value')
+  t.absent(sameValue({ a: 1 }, { a: 1, b: 2 }), 'added key')
+  t.absent(sameValue({ a: 1, b: 2 }, { a: 1 }), 'removed key')
+  t.absent(sameValue({ a: 1 }, { b: 1 }), 'same count, different key')
+  t.absent(sameValue({ a: undefined }, { b: undefined }), 'a key present only on one side')
+  t.absent(sameValue({ a: null }, {}), 'null is not a missing key')
+  t.absent(sameValue({ rma: { open: true } }, { rma: { open: false } }), 'nested change')
+})
+
+test('wo-backfill: sameValue compares arrays in order', (t) => {
+  t.ok(sameValue([], []))
+  t.ok(sameValue([1, 'a', null], [1, 'a', null]))
+  t.ok(sameValue([[1, 2], { a: 1 }], [[1, 2], { a: 1 }]))
+  t.absent(sameValue([1, 2], [2, 1]), 'order matters in a list')
+  t.absent(sameValue([1], [1, 1]), 'length matters')
+  t.absent(sameValue([{ a: 1 }], [{ a: 2 }]))
+})
+
+test('wo-backfill: sameValue never matches an array against an object', (t) => {
+  t.absent(sameValue([], {}))
+  t.absent(sameValue({}, []))
+  t.absent(sameValue(['x'], { 0: 'x' }))
+  t.absent(sameValue({ 0: 'x', length: 1 }, ['x']))
 })
 
 test('wo-backfill: isConfirmedIssuesOnlyUpdate needs the field and nothing else changed', (t) => {

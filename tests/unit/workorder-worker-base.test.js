@@ -755,15 +755,17 @@ test('wo-lock: locked must be a boolean', (t) => {
   const r = newRack()
   r.mem.things = { open: { id: 'open', info: { status: WORK_ORDER_STATUSES.OPEN } } }
   t.exception(() => r._validateUpdateThing({ id: 'open', info: { locked: 'yes' } }), /ERR_WO_LOCK_INVALID/)
-  t.exception(() => r._validateUpdateThing({ id: 'open', info: { locked: 1, issue: 'x' } }), /ERR_WO_LOCK_INVALID/)
+  t.exception(() => r._validateUpdateThing({ id: 'open', info: { locked: 1, lockedBy: 'x' } }), /ERR_WO_LOCK_INVALID/)
 })
 
-test('wo-lock: an ordinary update cannot write lockedBy / lockedAt', (t) => {
+test('wo-lock: an ordinary update cannot write any lock field', (t) => {
   const r = newRack()
   r.mem.things = { open: { id: 'open', info: { status: WORK_ORDER_STATUSES.OPEN } } }
-  const req = { id: 'open', info: { issue: 'x', lockedBy: 'forged', lockedAt: 1 } }
-  r._validateUpdateThing(req)
-  t.alike(req.info, { issue: 'x' })
+  for (const locked of [true, false, 'yes']) {
+    const req = { id: 'open', info: { issue: 'x', locked, lockedBy: 'forged', lockedAt: 1 } }
+    r._validateUpdateThing(req)
+    t.alike(req.info, { issue: 'x' }, `locked: ${JSON.stringify(locked)} is dropped, not applied`)
+  }
 })
 
 test('wo-lock: an unlocked WO keeps its existing update rules', (t) => {
