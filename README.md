@@ -85,6 +85,7 @@ Optional keys read by the work order worker. All sizes are in bytes.
 | `workOrderFileUploadTtlMs` | 15 min | How long an unfinished chunk upload lives after its last chunk |
 | `workOrderFileUploadSweepItvMs` | 60 s | How often expired chunk uploads are cleared |
 | `workOrderFileMimeAllowlist` | images, PDF, text, CSV, JSON, zip, rar | Accepted MIME types. Zip and rar uploads must start with an archive signature |
+| `workOrderCloseChecks` | `false` | Turns on the repair close checks (see [Work Order Close Rules](#work-order-close-rules)). Turn it on with the UI release that sends `confirmedIssues` |
 
 ## Starting the Worker
 
@@ -226,6 +227,24 @@ With the `hbm` block configured, a part in the container location is no longer a
 ```
 
 A part in the container whose `info.pos` does not name a seat of a configured tank is counted in neither. Without the `hbm` block the stats are unchanged and `seated_parts_tank_group_cnt` is not written. The ork needs a `seated_parts_tank_group_cnt_aggr` entry in its `aggr.stats.json` to serve the count.
+
+### Work Order Close Rules
+
+`info.confirmedIssues` is a list of keys from `WORK_ORDER_CONFIRMED_ISSUES` in `workers/lib/constants.js`: 5 parents and 15 subcategories. Only subcategory keys are stored, each prefixed by its parent (`cb_replace.erratic_behavior`, `psu_replace.erratic_behavior`); labels are not stored. Every write that carries the field must send an array of known keys without duplicates, else `ERR_WO_CONFIRMED_ISSUES_INVALID`.
+
+With `workOrderCloseChecks` on, a repair work order (type `3`, `4` or `5`) going to `closed`, by update or by registering it closed, must pass these checks against the work order as it will be after the write:
+
+| Rule | Error |
+|------|-------|
+| `info.issue` is not empty | `ERR_WO_CLOSE_ISSUE_REQUIRED` |
+| `info.confirmedIssues` has at least one key | `ERR_WO_CLOSE_CONFIRMED_ISSUES_REQUIRED` |
+| With `other.clarify_in_remarks` selected, the work order has a comment of kind `note` | `ERR_WO_CLOSE_REMARKS_REQUIRED` |
+
+Register and Move work orders, and cancelling, are not checked.
+
+A closed, unlocked repair work order accepts an update that changes only `confirmedIssues` without a reopen; other info fields may be resent with their stored values. The list may not become empty there (`ERR_WO_CLOSE_CONFIRMED_ISSUES_REQUIRED`). Every other edit still needs a reopen.
+
+The worker owns `info.closedAt`: it is stamped on the move to `closed` and nulled on reopen. A value sent by the caller is ignored, so a backfill keeps the original closure date and a reopen and re-close moves it.
 
 ## RPC Methods
 

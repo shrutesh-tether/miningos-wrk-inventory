@@ -7,6 +7,11 @@ const WrkInventoryRack = require('./worker-base')
 const { validateWarranty } = require('./warranty-schemas')
 const { resolveFileMime, joinBlobs } = require('./workorder-files')
 const {
+  validateConfirmedIssues,
+  assertRepairCloseAllowed,
+  isConfirmedIssuesOnlyUpdate
+} = require('./confirmed-issues')
+const {
   WORK_ORDER_THING_TYPE,
   WORK_ORDER_TYPES,
   WORK_ORDER_REPAIR_TYPES,
@@ -30,7 +35,8 @@ const {
   WORK_ORDER_COUNTER_KEY_PREFIX,
   WORK_ORDER_COUNTER_CAS_MAX_ATTEMPTS,
   WORK_ORDER_VALID_DEVICE_TYPES,
-  WORK_ORDER_LOCK_FIELDS
+  WORK_ORDER_LOCK_FIELDS,
+  ERRORS
 } = require('./constants')
 
 const WO_TYPES = new Set(Object.values(WORK_ORDER_TYPES))
@@ -77,6 +83,9 @@ class WrkWorkOrderRack extends WrkInventoryRack {
         this.workOrderFileMimeAllowlist = new Set(
           this.conf?.thing?.workOrderFileMimeAllowlist || WORK_ORDER_FILE_MIME_ALLOWLIST_DEFAULT
         )
+        // Off until the UI can send confirmedIssues; with it on, repair WOs
+        // cannot close without them.
+        this.workOrderCloseChecks = this.conf?.thing?.workOrderCloseChecks === true
 
         const rpcServer = this.net_r0.rpcServer
         for (const method of FILE_RPC_METHODS) {
@@ -162,9 +171,15 @@ class WrkWorkOrderRack extends WrkInventoryRack {
         throw new Error('ERR_WO_ISSUE_INVALID')
       }
     }
+    validateConfirmedIssues(data.info.confirmedIssues)
     const autoClose = data.info.type === WORK_ORDER_TYPES.REGISTER || data.info.type === WORK_ORDER_TYPES.MOVE
     data.info.status = data.info.status || (autoClose ? WORK_ORDER_STATUSES.CLOSED : WORK_ORDER_STATUSES.OPEN)
-    if (data.info.status === WORK_ORDER_STATUSES.CLOSED) data.info.closedAt = data.info.closedAt ?? Date.now()
+    const closed = data.info.status === WORK_ORDER_STATUSES.CLOSED
+    if (closed && this.workOrderCloseChecks && WO_REPAIR_TYPES.has(data.info.type)) {
+      assertRepairCloseAllowed(data.info, [])
+    }
+    // The worker owns closedAt; a caller-sent value is ignored.
+    data.info.closedAt = closed ? Date.now() : null
     data.info.assignedTo = data.info.assignedTo ?? null
     data.info.finalResult = data.info.finalResult ?? null
     data.info.warranty = data.info.warranty ?? null
@@ -212,8 +227,21 @@ class WrkWorkOrderRack extends WrkInventoryRack {
       return
     }
 
+    // The worker owns closedAt; a caller-sent value is ignored.
+    if (data.info) delete data.info.closedAt
+    validateConfirmedIssues(data.info?.confirmedIssues)
+
     const currentStatus = current.info?.status
     const nextStatus = data.info?.status
+    const repair = WO_REPAIR_TYPES.has(current.info?.type)
+
+    // Backfill: a closed repair WO takes confirmedIssues without a reopen, so
+    // it keeps its closure date. It may not lose them all.
+    if (repair && currentStatus === WORK_ORDER_STATUSES.CLOSED && isConfirmedIssuesOnlyUpdate(data, current)) {
+      if (data.info.confirmedIssues.length === 0) throw new Error(ERRORS.WO_CLOSE_CONFIRMED_ISSUES_REQUIRED)
+      this._stampLockFields(data)
+      return
+    }
 
     const editableTerminal = current.info?.type === WORK_ORDER_TYPES.REGISTER || current.info?.type === WORK_ORDER_TYPES.MOVE
     const reopening = nextStatus != null && Boolean(WORK_ORDER_VALID_TRANSITIONS[currentStatus]?.has(nextStatus))
@@ -233,6 +261,20 @@ class WrkWorkOrderRack extends WrkInventoryRack {
 
     if (data.info?.warranty !== undefined) {
       validateWarranty(data.info.warranty)
+    }
+
+    const closing = nextStatus === WORK_ORDER_STATUSES.CLOSED && currentStatus !== WORK_ORDER_STATUSES.CLOSED
+    const leavingClosed = currentStatus === WORK_ORDER_STATUSES.CLOSED && nextStatus != null &&
+      nextStatus !== WORK_ORDER_STATUSES.CLOSED
+    if (closing && repair && this.workOrderCloseChecks) {
+      const nextInfo = data.forceOverwrite ? data.info : { ...current.info, ...data.info }
+      assertRepairCloseAllowed(nextInfo, current.comments)
+    }
+    if (data.info) {
+      if (closing) data.info.closedAt = Date.now()
+      else if (leavingClosed) data.info.closedAt = null
+      // forceOverwrite replaces info whole, so carry the stored date over.
+      else if (data.forceOverwrite) data.info.closedAt = current.info?.closedAt ?? null
     }
 
     this._stampLockFields(data)

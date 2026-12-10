@@ -69,6 +69,61 @@ const WORK_ORDER_VALID_DEVICE_TYPES = ['miner', 'psu', 'hashboard', 'controller'
 
 const WORK_ORDER_LOCK_FIELDS = ['locked', 'lockedBy', 'lockedAt']
 
+// Confirmed issues taxonomy. A WO stores the sub keys only; a key carries its
+// parent because some labels ("erratic behavior") exist under two parents.
+const WORK_ORDER_CONFIRMED_ISSUES = [
+  {
+    key: 'config_software',
+    label: 'Config / Software',
+    subs: [
+      { key: 'config_software.pools_configuration', label: 'Pools configuration' },
+      { key: 'config_software.os_reinstall', label: 'OS reinstall' },
+      { key: 'config_software.fw', label: 'FW (upgrade or reinstall)' }
+    ]
+  },
+  {
+    key: 'cb_replace',
+    label: 'CB replace',
+    subs: [
+      { key: 'cb_replace.no_turn_on', label: 'no turn on' },
+      { key: 'cb_replace.erratic_behavior', label: 'erratic behavior' },
+      { key: 'cb_replace.network_fail', label: 'network fail' }
+    ]
+  },
+  {
+    key: 'psu_replace',
+    label: 'PSU replace',
+    subs: [
+      { key: 'psu_replace.no_turn_on_cb', label: 'no turn on - CB' },
+      { key: 'psu_replace.no_power_to_hb', label: 'no power to HB' },
+      { key: 'psu_replace.erratic_behavior', label: 'erratic behavior' }
+    ]
+  },
+  {
+    key: 'hb_repair',
+    label: 'HB repair',
+    subs: [
+      { key: 'hb_repair.i2c_bus', label: 'I2C bus' },
+      { key: 'hb_repair.uart_io', label: 'UART I/O' },
+      { key: 'hb_repair.asic_group_ldo', label: 'Asic group - LDO or signal power bus' },
+      { key: 'hb_repair.asic_group_short', label: 'Asic group - Asic chip short (signal or power)' },
+      { key: 'hb_repair.single_asic', label: 'Single Asic chip (no short)' }
+    ]
+  },
+  {
+    key: 'other',
+    label: 'Other',
+    subs: [
+      { key: 'other.clarify_in_remarks', label: 'Clarify in "Remarks"' }
+    ]
+  }
+]
+
+// Selecting it makes a Remarks note mandatory before the WO can close.
+const WORK_ORDER_CONFIRMED_ISSUE_NEEDS_REMARKS = 'other.clarify_in_remarks'
+
+const WORK_ORDER_REMARKS_COMMENT_KIND = 'note'
+
 const MINER_LOCATIONS = ['workshop.warehouse', 'workshop.lab', 'site.warehouse', 'site.lab', 'site.container', 'miner.room', 'vendor', 'acme.container', 'scrapped', 'disposed', 'unknown']
 
 const HBM_TANK_TYPES = ['canaan', 'whatsminer']
@@ -89,6 +144,7 @@ const ERRORS = {
   WO_CLOSE_ISSUE_REQUIRED: 'ERR_WO_CLOSE_ISSUE_REQUIRED',
   WO_CLOSE_CONFIRMED_ISSUES_REQUIRED: 'ERR_WO_CLOSE_CONFIRMED_ISSUES_REQUIRED',
   WO_CLOSE_REMARKS_REQUIRED: 'ERR_WO_CLOSE_REMARKS_REQUIRED',
+  WO_CONFIRMED_ISSUES_INVALID: 'ERR_WO_CONFIRMED_ISSUES_INVALID',
   WO_LOCKED: 'ERR_WO_LOCKED'
 }
 
@@ -169,6 +225,9 @@ module.exports = {
   WORK_ORDER_COUNTER_CAS_MAX_ATTEMPTS,
   WORK_ORDER_VALID_DEVICE_TYPES,
   WORK_ORDER_LOCK_FIELDS,
+  WORK_ORDER_CONFIRMED_ISSUES,
+  WORK_ORDER_CONFIRMED_ISSUE_NEEDS_REMARKS,
+  WORK_ORDER_REMARKS_COMMENT_KIND,
   SPARE_PART_INITIAL_LOCATION,
   MINER_LOCATIONS,
   HBM_TANK_TYPES,
